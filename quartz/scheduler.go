@@ -3,6 +3,7 @@ package quartz
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"sync"
 	"time"
@@ -56,13 +57,20 @@ type Scheduler interface {
 	// Clear removes all of the scheduled jobs.
 	Clear() error
 
-	// Wait blocks until the scheduler stops running and all jobs
-	// have returned. Wait will return when the context passed to
-	// it has expired. Until the context passed to start is
-	// cancelled or Stop is called directly.
+	// Wait blocks until the scheduler stops running and all supervised job
+	// executions have returned or been abandoned after the configured
+	// shutdown grace period. Wait also returns when the context passed to it
+	// expires. The scheduler stops when the context passed to Start is
+	// canceled or Stop is called directly.
 	Wait(context.Context)
 
-	// Stop shutdowns the scheduler.
+	// GetJobExecutionStats returns cumulative execution statistics for the
+	// specified job. The second return value is false if the job has no
+	// execution history in this scheduler.
+	GetJobExecutionStats(jobKey *JobKey) (JobExecutionStats, bool)
+
+	// Stop shuts down the scheduler and cancels running jobs. Use Wait to wait
+	// for job cleanup, bounded by the configured shutdown grace period.
 	Stop()
 }
 
@@ -89,6 +97,8 @@ type StdScheduler struct {
 
 	queue       JobQueue
 	queueLocker sync.Locker
+
+	stats *statsRegistry
 
 	opts   SchedulerConfig
 	logger logger.Logger
@@ -142,6 +152,14 @@ type SchedulerConfig struct {
 	// Job implementations with access to additional contextual information
 	// about the job.
 	JobMetadata bool
+
+	// ShutdownTimeout is the grace period after the scheduler context is
+	// canceled during shutdown. Running jobs are canceled immediately, then
+	// awaited for this duration to allow cleanup. Executions that are still
+	// running when the grace period expires are abandoned so shutdown can
+	// complete. A zero value abandons running jobs immediately.
+	// By default, NewStdScheduler sets the grace period to 30 seconds.
+	ShutdownTimeout time.Duration
 }
 
 // JobMetadata provides read-only details about a specific job execution's scheduling
@@ -226,6 +244,19 @@ func WithMisfiredChan(misfiredChan chan ScheduledJob) SchedulerOpt {
 	}
 }
 
+// WithShutdownTimeout configures the grace period after scheduler shutdown
+// starts. Running jobs are canceled immediately and then given this duration
+// to return before the scheduler abandons them and completes shutdown.
+func WithShutdownTimeout(timeout time.Duration) SchedulerOpt {
+	return func(c *StdScheduler) error {
+		if timeout < 0 {
+			return newIllegalArgumentError("shutdownTimeout must be non-negative")
+		}
+		c.opts.ShutdownTimeout = timeout
+		return nil
+	}
+}
+
 // WithQueue configures the scheduler's job queue.
 // Custom [JobQueue] and [sync.Locker] implementations can be provided to manage scheduled
 // jobs which allows for persistent storage in distributed mode.
@@ -268,6 +299,7 @@ func WithLogger(logger logger.Logger) SchedulerOpt {
 //   - WithOutdatedThreshold(outdatedThreshold time.Duration)
 //   - WithRetryInterval(retryInterval time.Duration)
 //   - WithMisfiredChan(misfiredChan chan ScheduledJob)
+//   - WithShutdownTimeout(timeout time.Duration)
 //   - WithQueue(queue JobQueue, queueLocker sync.Locker)
 //   - WithLogger(logger logger.Logger)
 //
@@ -282,6 +314,7 @@ func NewStdScheduler(opts ...SchedulerOpt) (Scheduler, error) {
 	config := SchedulerConfig{
 		OutdatedThreshold: 100 * time.Millisecond,
 		RetryInterval:     100 * time.Millisecond,
+		ShutdownTimeout:   30 * time.Second,
 	}
 
 	// initialize the scheduler with default values
@@ -290,6 +323,7 @@ func NewStdScheduler(opts ...SchedulerOpt) (Scheduler, error) {
 		dispatch:    make(chan dispatchedJob),
 		queue:       NewJobQueue(),
 		queueLocker: &sync.Mutex{},
+		stats:       newStatsRegistry(),
 		opts:        config,
 		logger:      logger.NoOpLogger{},
 	}
@@ -662,37 +696,193 @@ func (sched *StdScheduler) executeAndReschedule(ctx context.Context) {
 	}
 }
 
-func (sched *StdScheduler) executeWithRetries(ctx context.Context, jobDetail *JobDetail) {
-	// recover from unhandled panics that may occur during job execution
-	defer func() {
-		if err := recover(); err != nil {
-			sched.logger.Error("Job panicked", "key", jobDetail.jobKey.String(),
-				"error", err)
-		}
-	}()
+type executionOutcome int
 
-	err := jobDetail.job.Execute(ctx)
-	if err == nil {
+const (
+	executionSucceeded executionOutcome = iota
+	executionFailed
+	executionTimedOut
+	executionAbandoned
+)
+
+type executionResult struct {
+	err       error
+	outcome   executionOutcome
+	abandoned bool
+}
+
+func (sched *StdScheduler) executeWithRetries(ctx context.Context, jobDetail *JobDetail) {
+	if ctx.Err() != nil {
 		return
 	}
-retryLoop:
-	for i := 1; i <= jobDetail.opts.MaxRetries; i++ {
-		timer := time.NewTimer(jobDetail.opts.RetryInterval)
+
+	executionCtx := ctx
+	if timeout := jobDetail.opts.ExecutionTimeout; timeout > 0 {
+		var cancel context.CancelFunc
+		executionCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
+	jobKey := jobDetail.jobKey
+	sched.stats.start(jobKey)
+
+	for attempt := 0; ; attempt++ {
+		result := sched.executeAttempt(ctx, executionCtx, jobDetail)
+		switch result.outcome {
+		case executionSucceeded:
+			sched.stats.complete(jobKey)
+			return
+
+		case executionFailed:
+			if attempt >= jobDetail.opts.MaxRetries {
+				sched.stats.fail(jobKey)
+				sched.logger.Warn("Job terminated", "key", jobKey.String(),
+					"error", result.err)
+				return
+			}
+			if !sched.waitForRetry(executionCtx, jobDetail, attempt+1) {
+				if errors.Is(executionCtx.Err(), context.DeadlineExceeded) {
+					sched.stats.timeout(jobKey)
+					sched.logger.Warn("Job execution timed out",
+						"key", jobKey.String(),
+						"timeout", jobDetail.opts.ExecutionTimeout,
+					)
+				} else {
+					sched.stats.fail(jobKey)
+					sched.logger.Warn("Job terminated", "key", jobKey.String(),
+						"error", result.err)
+				}
+				return
+			}
+
+		case executionTimedOut:
+			sched.stats.timeout(jobKey)
+			if result.abandoned {
+				sched.logAbandoned(jobKey, "execution timeout", jobDetail.opts.ExecutionTimeout)
+			} else {
+				sched.logger.Warn("Job execution timed out",
+					"key", jobKey.String(),
+					"timeout", jobDetail.opts.ExecutionTimeout,
+				)
+			}
+			return
+
+		case executionAbandoned:
+			sched.logAbandoned(jobKey, "shutdown grace period expired",
+				sched.opts.ShutdownTimeout)
+			return
+		}
+	}
+}
+
+func (sched *StdScheduler) executeAttempt(
+	parentCtx context.Context,
+	executionCtx context.Context,
+	jobDetail *JobDetail,
+) executionResult {
+	resultCh := make(chan error, 1)
+	go func() {
+		resultCh <- sched.invokeJob(executionCtx, jobDetail)
+	}()
+
+	select {
+	case err := <-resultCh:
+		return resultFromError(err)
+
+	case <-executionCtx.Done():
+		if parentCtx.Err() != nil {
+			return sched.waitForShutdownCleanup(executionCtx, resultCh)
+		}
+
 		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
-			break retryLoop
-		}
-		sched.logger.Trace("Job retry", "key", jobDetail.jobKey.String(), "attempt", i)
-		err = jobDetail.job.Execute(ctx)
-		if err == nil {
-			break
+		case err := <-resultCh:
+			return resultFromError(err)
+		default:
+			return executionResult{
+				err:       executionCtx.Err(),
+				outcome:   executionTimedOut,
+				abandoned: true,
+			}
 		}
 	}
-	if err != nil {
-		sched.logger.Warn("Job terminated", "key", jobDetail.jobKey.String(), "error", err)
+}
+
+func (sched *StdScheduler) waitForShutdownCleanup(
+	executionCtx context.Context,
+	resultCh <-chan error,
+) executionResult {
+	if sched.opts.ShutdownTimeout <= 0 {
+		return executionResult{
+			err:       executionCtx.Err(),
+			outcome:   executionAbandoned,
+			abandoned: true,
+		}
 	}
+
+	timer := time.NewTimer(sched.opts.ShutdownTimeout)
+	defer timer.Stop()
+	select {
+	case err := <-resultCh:
+		return resultFromError(err)
+	case <-timer.C:
+		return executionResult{
+			err:       executionCtx.Err(),
+			outcome:   executionAbandoned,
+			abandoned: true,
+		}
+	}
+}
+
+func (sched *StdScheduler) invokeJob(
+	ctx context.Context,
+	jobDetail *JobDetail,
+) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			sched.logger.Error("Job panicked", "key", jobDetail.jobKey.String(),
+				"error", recovered)
+			err = fmt.Errorf("job panicked: %v", recovered)
+		}
+	}()
+	return jobDetail.job.Execute(ctx)
+}
+
+func (sched *StdScheduler) waitForRetry(
+	ctx context.Context,
+	jobDetail *JobDetail,
+	attempt int,
+) bool {
+	timer := time.NewTimer(jobDetail.opts.RetryInterval)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		sched.logger.Trace("Job retry", "key", jobDetail.jobKey.String(),
+			"attempt", attempt)
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (sched *StdScheduler) logAbandoned(
+	jobKey *JobKey,
+	reason string,
+	limit time.Duration,
+) {
+	abandonedTotal := sched.stats.abandon(jobKey)
+	sched.logger.Warn("Job execution abandoned",
+		"key", jobKey.String(),
+		"reason", reason,
+		"limit", limit,
+		"abandoned_total", abandonedTotal,
+	)
+}
+
+func resultFromError(err error) executionResult {
+	if err == nil {
+		return executionResult{outcome: executionSucceeded}
+	}
+	return executionResult{err: err, outcome: executionFailed}
 }
 
 func (sched *StdScheduler) validateJob(job ScheduledJob) (bool, func() (int64, error)) {

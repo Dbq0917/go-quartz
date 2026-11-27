@@ -15,6 +15,12 @@ type JobDetailOptions struct {
 	// Default: 1 second.
 	RetryInterval time.Duration
 
+	// ExecutionTimeout is the maximum duration of a single job execution,
+	// including retries. When the timeout expires, the context passed to the
+	// job is canceled and the execution is no longer awaited by the scheduler.
+	// A zero value disables the timeout and is the default.
+	ExecutionTimeout time.Duration
+
 	// Replace indicates whether the job should replace an existing job
 	// with the same key.
 	// Default: false.
@@ -29,10 +35,11 @@ type JobDetailOptions struct {
 // with the default values.
 func NewDefaultJobDetailOptions() *JobDetailOptions {
 	return &JobDetailOptions{ // using explicit default values for visibility
-		MaxRetries:    0,
-		RetryInterval: time.Second,
-		Replace:       false,
-		Suspended:     false,
+		MaxRetries:       0,
+		RetryInterval:    time.Second,
+		ExecutionTimeout: 0,
+		Replace:          false,
+		Suspended:        false,
 	}
 }
 

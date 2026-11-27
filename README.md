@@ -60,13 +60,20 @@ type Scheduler interface {
 	// Clear removes all of the scheduled jobs.
 	Clear() error
 
-	// Wait blocks until the scheduler stops running and all jobs
-	// have returned. Wait will return when the context passed to
-	// it has expired. Until the context passed to start is
-	// cancelled or Stop is called directly.
+	// Wait blocks until the scheduler stops running and all supervised job
+	// executions have returned or been abandoned after the configured
+	// shutdown grace period. Wait also returns when the context passed to it
+	// expires. The scheduler stops when the context passed to Start is
+	// canceled or Stop is called directly.
 	Wait(context.Context)
 
-	// Stop shutdowns the scheduler.
+	// GetJobExecutionStats returns cumulative execution statistics for the
+	// specified job. The second return value is false if the job has no
+	// execution history in this scheduler.
+	GetJobExecutionStats(jobKey *JobKey) (JobExecutionStats, bool)
+
+	// Stop shuts down the scheduler and cancels running jobs. Use Wait to wait
+	// for job cleanup, bounded by the configured shutdown grace period.
 	Stop()
 }
 ```
@@ -108,6 +115,36 @@ type Job interface {
 ```
 
 Several common Job implementations can be found in the [job](./job) package.
+
+### Execution timeouts and shutdown
+
+Use `JobDetailOptions.ExecutionTimeout` to bound an individual job execution,
+including retries. The timeout is disabled by default, so long-running batch
+jobs are not affected unless a limit is configured for them. When the limit
+expires, the context passed to `Job.Execute` is canceled.
+
+On shutdown, running jobs are canceled immediately and given a configurable
+grace period (`WithShutdownTimeout`, 30 seconds by default) to finish cleanup.
+Jobs that ignore context cancellation are abandoned when the grace period
+expires, so `Stop` followed by `Wait` cannot block indefinitely:
+
+```go
+opts := quartz.NewDefaultJobDetailOptions()
+opts.ExecutionTimeout = 45 * time.Minute
+
+scheduler, _ := quartz.NewStdScheduler(
+	quartz.WithShutdownTimeout(10 * time.Second),
+)
+
+jobDetail := quartz.NewJobDetailWithOptions(batchJob, jobKey, opts)
+_ = scheduler.ScheduleJob(jobDetail, trigger)
+```
+
+Per-job execution counters are available through `GetJobExecutionStats`.
+In particular, `Abandoned` reports how often the scheduler stopped waiting for
+a job, which makes jobs that repeatedly overrun their limits visible. An
+abandoned execution keeps running in its goroutine until the job returns, since
+Go cannot forcibly terminate a goroutine.
 
 ## Cron expression format
 
