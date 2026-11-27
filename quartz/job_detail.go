@@ -23,6 +23,13 @@ type JobDetailOptions struct {
 	// Suspended indicates whether the job is paused.
 	// Default: false.
 	Suspended bool
+
+	// MisfirePolicy configures how the scheduler recovers executions whose
+	// scheduled time has already passed by the time the job is dequeued,
+	// i.e. missed runs caused by scheduler downtime or resource starvation.
+	// Default: MisfirePolicySkip, which leaves the missed run
+	// unexecuted and reschedules from the current time.
+	MisfirePolicy MisfirePolicy
 }
 
 // NewDefaultJobDetailOptions returns a new instance of JobDetailOptions

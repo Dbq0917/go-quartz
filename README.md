@@ -143,6 +143,31 @@ translates to "last weekday of the month".
 
 <sup>2</sup> The names of months and days of the week are not case-sensitive. MON is the same as mon.
 
+## Misfire handling
+
+A job misfires when its scheduled execution time passes before the scheduler can run it, for example during a
+machine restart or while all worker threads are busy. Once a scheduled run is older than the configured
+`OutdatedThreshold`, the scheduler consults the per-job `MisfirePolicy` declared through `JobDetailOptions`:
+
+- `quartz.MisfirePolicySkip` (default): the missed run is not recovered. A misfire event is emitted to the
+  `MisfiredChan` listener, when one is configured, and the trigger is advanced from the current time.
+- `quartz.MisfirePolicyFireNow`: a single recovery execution is dispatched as soon as possible, then the trigger
+  is advanced from the original scheduled time so the job keeps its original schedule phase.
+- `quartz.MisfirePolicyMerge`: every missed run is collapsed into a single recovery execution, after which the
+  trigger is advanced from the current time, restarting the schedule from the next future fire time.
+
+Recovery executions never replay every missed tick one by one; both recovering policies produce a single run per
+misfire. To avoid a thundering herd after an outage, recovery runs are buffered in an internal queue and dispatched
+through a dedicated recovery loop at the pace configured by `WithMisfireRecoveryInterval`. The recovery queue is
+drained asynchronously, so a burst of thousands of misfired jobs can never block the scheduler main loop or the
+regular schedule.
+
+The handoff between the main loop and the job execution path (a worker pool or a dedicated dispatcher goroutine)
+goes through a channel whose capacity is configured by `WithDispatchQueueSize`. It is unbuffered by default, so a
+saturated worker pool applies backpressure to the main loop; setting a positive capacity lets the main loop absorb
+short bursts of due jobs instead of waiting, applying backpressure only once the buffer fills. Jobs are never
+silently dropped.
+
 ## Distributed mode
 
 The scheduler can use its own implementation of `quartz.JobQueue` to allow state sharing.  

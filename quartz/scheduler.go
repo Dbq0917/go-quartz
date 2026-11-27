@@ -85,6 +85,7 @@ type StdScheduler struct {
 	interrupt chan struct{}
 	cancel    context.CancelFunc
 	dispatch  chan dispatchedJob
+	misfired  *misfiredJobQueue
 	started   bool
 
 	queue       JobQueue
@@ -136,6 +137,31 @@ type SchedulerConfig struct {
 	// Adjust OutdatedThreshold to establish an acceptable delay time and
 	// ensure regular job execution.
 	MisfiredChan chan ScheduledJob
+
+	// DispatchQueueSize is the capacity of the internal buffered channel used
+	// to hand due jobs from the scheduler main loop to the execution path
+	// (a worker pool or a dedicated goroutine). A buffered channel absorbs
+	// short bursts of due jobs so that the main loop, which is also
+	// responsible for the regular schedule, is not blocked when the
+	// execution path is saturated. When the buffer is full, the main loop
+	// falls back to a context-aware blocking send rather than dropping jobs.
+	// This value is ignored when BlockingExecution is enabled, since jobs
+	// are then executed inline. The default value is zero, which leaves the
+	// channel unbuffered and applies backpressure to the main loop as soon
+	// as the configured workers are saturated, matching the historical
+	// behavior. Misfire recovery runs are decoupled separately through the
+	// misfire recovery queue and are never affected by this capacity.
+	DispatchQueueSize int
+
+	// MisfireRecoveryInterval is the minimum interval between two recovery
+	// executions dispatched for jobs that have missed their scheduled time.
+	// When a scheduler outage makes many jobs due at once, their recovery
+	// runs, as configured by the job's MisfirePolicy, are spread over time
+	// instead of being fired simultaneously and overwhelming downstream
+	// systems. A zero value disables pacing and dispatches recovery runs as
+	// soon as a slot is available. By default, NewStdScheduler sets it to
+	// 10 milliseconds.
+	MisfireRecoveryInterval time.Duration
 
 	// JobMetadata, when set to true, enables the scheduler to enrich the context
 	// passed to a job's Execute method with JobMetadata. This provides custom
@@ -226,6 +252,37 @@ func WithMisfiredChan(misfiredChan chan ScheduledJob) SchedulerOpt {
 	}
 }
 
+// WithDispatchQueueSize configures the capacity of the internal buffered
+// channel that transfers due jobs from the scheduler main loop to the job
+// execution path. The buffer keeps the main loop responsive to the regular
+// schedule when job execution is temporarily slower than job arrival. A
+// zero size makes the channel unbuffered. This option is ignored when
+// blocking execution is enabled.
+func WithDispatchQueueSize(size int) SchedulerOpt {
+	return func(c *StdScheduler) error {
+		if size < 0 {
+			return newIllegalArgumentError("dispatchQueueSize must be non-negative")
+		}
+		c.opts.DispatchQueueSize = size
+		return nil
+	}
+}
+
+// WithMisfireRecoveryInterval configures the minimum interval between
+// recovery executions of misfired jobs. Pacing spreads a burst of misfires
+// over time instead of firing all recovery runs at once. A zero interval
+// disables pacing.
+func WithMisfireRecoveryInterval(interval time.Duration) SchedulerOpt {
+	return func(c *StdScheduler) error {
+		if interval < 0 {
+			return newIllegalArgumentError(
+				"misfireRecoveryInterval must be non-negative")
+		}
+		c.opts.MisfireRecoveryInterval = interval
+		return nil
+	}
+}
+
 // WithQueue configures the scheduler's job queue.
 // Custom [JobQueue] and [sync.Locker] implementations can be provided to manage scheduled
 // jobs which allows for persistent storage in distributed mode.
@@ -268,6 +325,8 @@ func WithLogger(logger logger.Logger) SchedulerOpt {
 //   - WithOutdatedThreshold(outdatedThreshold time.Duration)
 //   - WithRetryInterval(retryInterval time.Duration)
 //   - WithMisfiredChan(misfiredChan chan ScheduledJob)
+//   - WithDispatchQueueSize(size int)
+//   - WithMisfireRecoveryInterval(interval time.Duration)
 //   - WithQueue(queue JobQueue, queueLocker sync.Locker)
 //   - WithLogger(logger logger.Logger)
 //
@@ -280,14 +339,16 @@ func WithLogger(logger logger.Logger) SchedulerOpt {
 func NewStdScheduler(opts ...SchedulerOpt) (Scheduler, error) {
 	// default scheduler configuration
 	config := SchedulerConfig{
-		OutdatedThreshold: 100 * time.Millisecond,
-		RetryInterval:     100 * time.Millisecond,
+		OutdatedThreshold:       100 * time.Millisecond,
+		RetryInterval:           100 * time.Millisecond,
+		DispatchQueueSize:       0,
+		MisfireRecoveryInterval: 10 * time.Millisecond,
 	}
 
 	// initialize the scheduler with default values
 	scheduler := &StdScheduler{
 		interrupt:   make(chan struct{}, 1),
-		dispatch:    make(chan dispatchedJob),
+		misfired:    newMisfiredJobQueue(),
 		queue:       NewJobQueue(),
 		queueLocker: &sync.Mutex{},
 		opts:        config,
@@ -300,6 +361,10 @@ func NewStdScheduler(opts ...SchedulerOpt) (Scheduler, error) {
 			return nil, err
 		}
 	}
+
+	// the dispatch channel capacity is configurable and must be created
+	// after the options have been applied
+	scheduler.dispatch = make(chan dispatchedJob, scheduler.opts.DispatchQueueSize)
 
 	return scheduler, nil
 }
@@ -367,6 +432,10 @@ func (sched *StdScheduler) Start(ctx context.Context) {
 	// start scheduler execution loop
 	sched.wg.Add(1)
 	go sched.startExecutionLoop(ctx)
+
+	// start the paced misfire recovery loop
+	sched.wg.Add(1)
+	go sched.startMisfireRecoveryLoop(ctx)
 
 	sched.started = true
 }
@@ -580,7 +649,10 @@ func (sched *StdScheduler) startExecutionLoop(ctx context.Context) {
 }
 
 func (sched *StdScheduler) startWorkers(ctx context.Context) {
-	if !sched.opts.BlockingExecution && sched.opts.WorkerLimit > 0 {
+	if sched.opts.BlockingExecution {
+		return
+	}
+	if sched.opts.WorkerLimit > 0 {
 		sched.logger.Debug("Starting scheduler workers", "n", sched.opts.WorkerLimit)
 		for i := 0; i < sched.opts.WorkerLimit; i++ {
 			sched.wg.Add(1)
@@ -596,7 +668,28 @@ func (sched *StdScheduler) startWorkers(ctx context.Context) {
 				}
 			}()
 		}
+		return
 	}
+
+	// Without a worker limit, a single dispatcher consumes the buffered
+	// channel and launches every job in its own goroutine. The buffer still
+	// decouples the main loop from job execution.
+	sched.wg.Add(1)
+	go func() {
+		defer sched.wg.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case dispatched := <-sched.dispatch:
+				sched.wg.Add(1)
+				go func(job dispatchedJob) {
+					defer sched.wg.Done()
+					sched.executeWithRetries(job.ctx, job.jobDetail)
+				}(dispatched)
+			}
+		}
+	}()
 }
 
 func (sched *StdScheduler) calculateNextTick() time.Duration {
@@ -624,7 +717,20 @@ func (sched *StdScheduler) calculateNextTick() time.Duration {
 
 func (sched *StdScheduler) executeAndReschedule(ctx context.Context) {
 	// fetch a job for processing
-	scheduled, valid := sched.fetchAndReschedule()
+	scheduled, valid, recoverMisfired := sched.fetchAndReschedule()
+
+	if recoverMisfired {
+		// Hand the recovery run to the paced recovery queue. The queue is
+		// backed by an unbounded in-memory slice and never blocks, so a
+		// burst of misfires cannot stall the main loop or the regular
+		// schedule. The recovery loop spreads the actual dispatches.
+		sched.misfired.enqueue(misfiredJob{
+			jobDetail: scheduled.JobDetail(),
+			runTime:   scheduled.NextRunTime(),
+		})
+		return
+	}
+
 	// return if the job is not valid
 	if !valid {
 		return
@@ -641,24 +747,91 @@ func (sched *StdScheduler) executeAndReschedule(ctx context.Context) {
 
 	sched.logger.Debug("Job is about to be executed",
 		"key", scheduled.JobDetail().jobKey.String())
+	sched.dispatchJob(ctx, dispatchedJob{
+		ctx:       ctx,
+		jobDetail: scheduled.JobDetail(),
+	})
+}
+
+// dispatchJob hands a due job to the configured execution path. In blocking
+// mode the job is executed inline; otherwise it is sent through the buffered
+// dispatch channel. A full buffer only blocks until a worker frees a slot or
+// the context is canceled; jobs are never silently dropped.
+func (sched *StdScheduler) dispatchJob(ctx context.Context, job dispatchedJob) {
 	switch {
 	case sched.opts.BlockingExecution:
-		sched.executeWithRetries(ctx, scheduled.JobDetail())
-	case sched.opts.WorkerLimit > 0:
+		sched.executeWithRetries(ctx, job.jobDetail)
+	default:
 		select {
-		case sched.dispatch <- dispatchedJob{
-			ctx:       ctx,
-			jobDetail: scheduled.JobDetail(),
-		}:
+		case sched.dispatch <- job:
 		case <-ctx.Done():
 			return
 		}
-	default:
-		sched.wg.Add(1)
-		go func() {
-			defer sched.wg.Done()
-			sched.executeWithRetries(ctx, scheduled.JobDetail())
-		}()
+	}
+}
+
+// startMisfireRecoveryLoop drains the recovery queue at the pace configured
+// by MisfireRecoveryInterval. Spreading the dispatches prevents a large
+// backlog of misfired jobs, e.g. after an hour of downtime, from hitting the
+// downstream systems all at once. The loop exits when the context is
+// canceled.
+func (sched *StdScheduler) startMisfireRecoveryLoop(ctx context.Context) {
+	defer sched.wg.Done()
+
+	for {
+		select {
+		case <-ctx.Done():
+			sched.logger.Info("Exit the misfire recovery loop")
+			return
+		case <-sched.misfired.notify:
+		}
+
+		sched.drainMisfiredQueue(ctx)
+	}
+}
+
+// drainMisfiredQueue dispatches every currently buffered recovery execution,
+// enforcing the configured minimum interval between dispatches.
+func (sched *StdScheduler) drainMisfiredQueue(ctx context.Context) {
+	for {
+		entry, ok := sched.misfired.dequeue()
+		if !ok {
+			return
+		}
+
+		if entry.jobDetail.opts.Suspended {
+			sched.logger.Debug("Skipping recovery of suspended job",
+				"key", entry.jobDetail.jobKey.String())
+			continue
+		}
+
+		recoveryCtx := ctx
+		if sched.opts.JobMetadata {
+			recoveryCtx = context.WithValue(
+				ctx,
+				JobMetadataContextKey,
+				JobMetadata{RunTime: entry.runTime},
+			)
+		}
+
+		sched.logger.Debug("Dispatching misfired job recovery",
+			"key", entry.jobDetail.jobKey.String(),
+			"backlog", sched.misfired.size())
+		sched.dispatchJob(recoveryCtx, dispatchedJob{
+			ctx:       recoveryCtx,
+			jobDetail: entry.jobDetail,
+		})
+
+		if sched.opts.MisfireRecoveryInterval <= 0 {
+			continue
+		}
+		timer := time.NewTimer(sched.opts.MisfireRecoveryInterval)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		}
 	}
 }
 
@@ -695,33 +868,59 @@ retryLoop:
 	}
 }
 
-func (sched *StdScheduler) validateJob(job ScheduledJob) (bool, func() (int64, error)) {
+// validationResult describes what the scheduler should do with a dequeued job.
+type validationResult struct {
+	// valid indicates that the job must be executed immediately on the
+	// regular execution path.
+	valid bool
+	// recoverMisfired indicates that the job missed its scheduled time and
+	// its policy requests a recovery execution through the paced recovery
+	// queue.
+	recoverMisfired bool
+	// nextRunTime is the time at which the job is scheduled next.
+	nextRunTime int64
+}
+
+func (sched *StdScheduler) validateJob(job ScheduledJob) (validationResult, error) {
 	if job.JobDetail().opts.Suspended {
-		return false, func() (int64, error) { return math.MaxInt64, nil }
+		return validationResult{nextRunTime: math.MaxInt64}, nil
 	}
 
 	now := NowNano()
 	if job.NextRunTime() < now-sched.opts.OutdatedThreshold.Nanoseconds() {
-		duration := time.Duration(now - job.NextRunTime())
-		sched.logger.Info("Job is outdated", "key", job.JobDetail().jobKey.String(),
-			"duration", duration)
-		select {
-		case sched.opts.MisfiredChan <- job:
-		default:
+		nextRunTime, recoverMisfired, err := sched.handleMisfire(job)
+		if err != nil {
+			return validationResult{}, err
 		}
-		return false, func() (int64, error) { return job.Trigger().NextFireTime(now) }
-	} else if job.NextRunTime() > now {
+		return validationResult{
+			valid:           false,
+			recoverMisfired: recoverMisfired,
+			nextRunTime:     nextRunTime,
+		}, nil
+	}
+
+	if job.NextRunTime() > now {
 		sched.logger.Debug("Job is not due to run yet",
 			"key", job.JobDetail().jobKey.String())
-		return false, func() (int64, error) { return job.NextRunTime(), nil }
+		return validationResult{nextRunTime: job.NextRunTime()}, nil
 	}
 
-	return true, func() (int64, error) {
-		return job.Trigger().NextFireTime(job.NextRunTime())
+	// The job is due: advance the trigger from the current fire time rather
+	// than from the wall clock, so a tick delayed by scheduler load does not
+	// cause the next scheduled run to be skipped permanently.
+	nextRunTime, err := job.Trigger().NextFireTime(job.NextRunTime())
+	if err != nil {
+		// An expiring trigger, such as RunOnceTrigger, signals the end of
+		// its schedule through an error. The current execution still has
+		// to run; the job is simply not rescheduled afterwards.
+		sched.logger.Info("Trigger has expired after the current fire",
+			"key", job.JobDetail().jobKey.String(), "error", err)
+		return validationResult{valid: true}, nil
 	}
+	return validationResult{valid: true, nextRunTime: nextRunTime}, nil
 }
 
-func (sched *StdScheduler) fetchAndReschedule() (ScheduledJob, bool) {
+func (sched *StdScheduler) fetchAndReschedule() (ScheduledJob, bool, bool) {
 	sched.queueLocker.Lock()
 	defer sched.queueLocker.Unlock()
 
@@ -733,36 +932,35 @@ func (sched *StdScheduler) fetchAndReschedule() (ScheduledJob, bool) {
 		} else {
 			sched.logger.Error("Failed to fetch a job from the queue", "error", err)
 		}
-		return nil, false
+		return nil, false, false
 	}
 
 	// validate the job
-	valid, nextRunTimeExtractor := sched.validateJob(job)
-
-	// calculate next run time for the job
-	nextRunTime, err := nextRunTimeExtractor()
+	result, err := sched.validateJob(job)
 	if err != nil {
 		sched.logger.Info("Job exited the execution loop",
 			"key", job.JobDetail().jobKey.String(), "error", err)
-		return job, valid
+		return job, false, false
 	}
 
 	// reschedule the job
-	toSchedule := &scheduledJob{
-		job:      job.JobDetail(),
-		trigger:  job.Trigger(),
-		priority: nextRunTime,
-	}
-	if err := sched.queue.Push(toSchedule); err != nil {
-		sched.logger.Error("Failed to reschedule job",
-			"key", toSchedule.JobDetail().jobKey.String(), "error", err)
-	} else {
-		sched.logger.Trace("Successfully rescheduled job",
-			"key", toSchedule.JobDetail().jobKey.String())
-		sched.Reset()
+	if result.nextRunTime != 0 {
+		toSchedule := &scheduledJob{
+			job:      job.JobDetail(),
+			trigger:  job.Trigger(),
+			priority: result.nextRunTime,
+		}
+		if err := sched.queue.Push(toSchedule); err != nil {
+			sched.logger.Error("Failed to reschedule job",
+				"key", toSchedule.JobDetail().jobKey.String(), "error", err)
+		} else {
+			sched.logger.Trace("Successfully rescheduled job",
+				"key", toSchedule.JobDetail().jobKey.String())
+			sched.Reset()
+		}
 	}
 
-	return job, valid
+	return job, result.valid, result.recoverMisfired
 }
 
 // Reset is called internally to recalculate the closest job timing when there
